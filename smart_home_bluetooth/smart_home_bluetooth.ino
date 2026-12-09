@@ -1,156 +1,120 @@
-/**
+/*
  * Smart Home Lighting & Fan Automation System Powered by Bluetooth
  *
  * Hardware:
- *  - Arduino Uno / Nano (ATmega328P)
- *  - HC-05 Bluetooth Module (9600 baud, SoftwareSerial on D10/D11)
+ *  - Arduino Uno / Nano
+ *  - HC-05 Bluetooth Module (TX -> D10, RX -> D11 via 1k/2k voltage divider)
  *  - 4-Channel 5V Relay Module (D2: Light 1, D3: Light 2, D4: Fan 1, D5: Fan 2)
- *  - Optional Manual Wall Switches (D6..D9 with INPUT_PULLUP to GND)
+ *  - Optional Physical Switches (D6-D9 to GND using INPUT_PULLUP)
  */
 
-#include "ApplianceController.h"
-#include <EEPROM.h>
 #include <SoftwareSerial.h>
 
-// ---------------- Configuration ----------------
-#define BT_RX_PIN 10 // Connect to HC-05 TX
-#define BT_TX_PIN 11 // Connect to HC-05 RX (via 1k/2k voltage divider)
-#define BT_BAUD_RATE 9600
-#define USB_BAUD_RATE 9600
+// HC-05 Bluetooth pins (RX, TX)
+SoftwareSerial bluetooth(10, 11);
 
-// Most 5V optocoupler relay modules are Active-LOW (LOW turns the relay ON).
-// Set to false if your relay module is Active-HIGH.
-#define RELAY_ACTIVE_LOW true
+// Most 5V relay modules are Active-LOW (LOW = ON, HIGH = OFF)
+const bool RELAY_ACTIVE_LOW = true;
 
-// Persist appliance states in EEPROM across power cycles
-#define ENABLE_EEPROM_PERSISTENCE true
-#define EEPROM_MAGIC_ADDR 0
-#define EEPROM_STATE_ADDR 1
-#define EEPROM_MAGIC_BYTE 0xA5
+const int NUM_DEVICES = 4;
+const int RELAY_PINS[NUM_DEVICES]  = {2, 3, 4, 5}; // Light 1, Light 2, Fan 1, Fan 2
+const int SWITCH_PINS[NUM_DEVICES] = {6, 7, 8, 9}; // Optional manual wall switches
+const char* DEVICE_NAMES[NUM_DEVICES] = {"Light 1", "Light 2", "Fan 1", "Fan 2"};
 
-// Debounce interval for physical wall switches (ms)
-#define SWITCH_DEBOUNCE_MS 50
+bool deviceState[NUM_DEVICES] = {false, false, false, false};
+bool lastSwitchState[NUM_DEVICES] = {HIGH, HIGH, HIGH, HIGH};
 
-const uint8_t RELAY_PINS[ApplianceController::MAX_APPLIANCES] = {2, 3, 4, 5};
-const uint8_t SWITCH_PINS[ApplianceController::MAX_APPLIANCES] = {6, 7, 8, 9};
+void setDevice(int index, bool on) {
+    deviceState[index] = on;
+    int level = RELAY_ACTIVE_LOW ? (on ? LOW : HIGH) : (on ? HIGH : LOW);
+    digitalWrite(RELAY_PINS[index], level);
 
-// ---------------- Globals ----------------
-SoftwareSerial btSerial(BT_RX_PIN, BT_TX_PIN);
-
-void sendResponse(const char *msg, void * /*ctx*/) {
-  btSerial.print(msg);
-  Serial.print(msg);
+    String msg = String(DEVICE_NAMES[index]) + (on ? ": ON" : ": OFF");
+    bluetooth.println(msg);
+    Serial.println(msg);
 }
 
-ApplianceController controller(sendResponse, nullptr);
-
-uint8_t lastSavedMask = 0;
-bool lastSwitchReading[ApplianceController::MAX_APPLIANCES] = {HIGH, HIGH, HIGH,
-                                                               HIGH};
-bool stableSwitchState[ApplianceController::MAX_APPLIANCES] = {HIGH, HIGH, HIGH,
-                                                               HIGH};
-uint32_t lastDebounceTime[ApplianceController::MAX_APPLIANCES] = {0, 0, 0, 0};
-
-// ---------------- Hardware Helpers ----------------
-void applyRelaysToHardware() {
-  for (uint8_t i = 0; i < ApplianceController::MAX_APPLIANCES; ++i) {
-    bool isOn = controller.getState(i);
-    uint8_t pinLevel =
-        RELAY_ACTIVE_LOW ? (isOn ? LOW : HIGH) : (isOn ? HIGH : LOW);
-    digitalWrite(RELAY_PINS[i], pinLevel);
-  }
-  digitalWrite(LED_BUILTIN, controller.anyOn() ? HIGH : LOW);
-}
-
-void saveStateIfChanged() {
-#if ENABLE_EEPROM_PERSISTENCE
-  uint8_t currentMask = controller.getStateMask();
-  if (currentMask != lastSavedMask) {
-    EEPROM.update(EEPROM_MAGIC_ADDR, EEPROM_MAGIC_BYTE);
-    EEPROM.update(EEPROM_STATE_ADDR, currentMask);
-    lastSavedMask = currentMask;
-  }
-#endif
-}
-
-void loadSavedState() {
-#if ENABLE_EEPROM_PERSISTENCE
-  if (EEPROM.read(EEPROM_MAGIC_ADDR) == EEPROM_MAGIC_BYTE) {
-    uint8_t savedMask = EEPROM.read(EEPROM_STATE_ADDR) & 0x0F;
-    controller.loadStateMask(savedMask);
-    lastSavedMask = savedMask;
-  }
-#endif
-}
-
-void pollPhysicalSwitches(uint32_t nowMs) {
-  for (uint8_t i = 0; i < ApplianceController::MAX_APPLIANCES; ++i) {
-    bool reading = digitalRead(SWITCH_PINS[i]);
-
-    if (reading != lastSwitchReading[i]) {
-      lastDebounceTime[i] = nowMs;
-      lastSwitchReading[i] = reading;
+void setAllDevices(bool on) {
+    for (int i = 0; i < NUM_DEVICES; i++) {
+        deviceState[i] = on;
+        int level = RELAY_ACTIVE_LOW ? (on ? LOW : HIGH) : (on ? HIGH : LOW);
+        digitalWrite(RELAY_PINS[i], level);
     }
-
-    if ((nowMs - lastDebounceTime[i]) >= SWITCH_DEBOUNCE_MS) {
-      if (reading != stableSwitchState[i]) {
-        stableSwitchState[i] = reading;
-        // Trigger toggle on falling edge (button press / switch closed to GND)
-        if (stableSwitchState[i] == LOW) {
-          controller.toggleAppliance(i);
-          applyRelaysToHardware();
-          saveStateIfChanged();
-        }
-      }
-    }
-  }
+    String msg = on ? "ALL APPLIANCES: ON" : "ALL APPLIANCES: OFF";
+    bluetooth.println(msg);
+    Serial.println(msg);
 }
 
-// ---------------- Arduino Entry Points ----------------
+void printStatus() {
+    bluetooth.println("--- STATUS ---");
+    for (int i = 0; i < NUM_DEVICES; i++) {
+        bluetooth.println(String(DEVICE_NAMES[i]) + (deviceState[i] ? ": ON" : ": OFF"));
+    }
+}
+
+void handleCommand(char cmd) {
+    switch (cmd) {
+        case 'A': setDevice(0, true);  break; // Light 1 ON
+        case 'a': setDevice(0, false); break; // Light 1 OFF
+        case 'B': setDevice(1, true);  break; // Light 2 ON
+        case 'b': setDevice(1, false); break; // Light 2 OFF
+        case 'C': setDevice(2, true);  break; // Fan 1 ON
+        case 'c': setDevice(2, false); break; // Fan 1 OFF
+        case 'D': setDevice(3, true);  break; // Fan 2 ON
+        case 'd': setDevice(3, false); break; // Fan 2 OFF
+
+        case '1': setDevice(0, !deviceState[0]); break; // Toggle Light 1
+        case '2': setDevice(1, !deviceState[1]); break; // Toggle Light 2
+        case '3': setDevice(2, !deviceState[2]); break; // Toggle Fan 1
+        case '4': setDevice(3, !deviceState[3]); break; // Toggle Fan 2
+
+        case 'X': setAllDevices(true);  break; // All ON
+        case 'x':
+        case '0': setAllDevices(false); break; // All OFF
+
+        case 'S':
+        case 's':
+        case '?': printStatus(); break;
+
+        default: break; // Ignore whitespace/newlines
+    }
+}
+
 void setup() {
-  pinMode(LED_BUILTIN, OUTPUT);
+    Serial.begin(9600);
+    bluetooth.begin(9600);
 
-  for (uint8_t i = 0; i < ApplianceController::MAX_APPLIANCES; ++i) {
-    // Pre-write OFF level before setting OUTPUT to avoid relay chatter at boot
-    digitalWrite(RELAY_PINS[i], RELAY_ACTIVE_LOW ? HIGH : LOW);
-    pinMode(RELAY_PINS[i], OUTPUT);
+    for (int i = 0; i < NUM_DEVICES; i++) {
+        digitalWrite(RELAY_PINS[i], RELAY_ACTIVE_LOW ? HIGH : LOW);
+        pinMode(RELAY_PINS[i], OUTPUT);
+        pinMode(SWITCH_PINS[i], INPUT_PULLUP);
+        lastSwitchState[i] = digitalRead(SWITCH_PINS[i]);
+    }
 
-    pinMode(SWITCH_PINS[i], INPUT_PULLUP);
-    lastSwitchReading[i] = digitalRead(SWITCH_PINS[i]);
-    stableSwitchState[i] = lastSwitchReading[i];
-  }
-
-  Serial.begin(USB_BAUD_RATE);
-  btSerial.begin(BT_BAUD_RATE);
-
-  loadSavedState();
-  applyRelaysToHardware();
-
-  sendResponse("\r\nSmart Home Bluetooth Controller Ready.\r\n", nullptr);
-  controller.printHelp();
+    bluetooth.println("Smart Home Bluetooth Ready (Send A/a, B/b, C/c, D/d, 1-4, X/x, S)");
+    Serial.println("Smart Home Bluetooth Ready.");
 }
 
 void loop() {
-  uint32_t nowMs = millis();
+    // Check Bluetooth commands from phone/laptop
+    while (bluetooth.available() > 0) {
+        handleCommand(bluetooth.read());
+    }
 
-  while (btSerial.available() > 0) {
-    char c = static_cast<char>(btSerial.read());
-    controller.processByte(c, nowMs);
-    applyRelaysToHardware();
-    saveStateIfChanged();
-  }
+    // Also allow testing via USB Serial Monitor
+    while (Serial.available() > 0) {
+        handleCommand(Serial.read());
+    }
 
-  // Also allow testing/control over USB Serial Monitor
-  while (Serial.available() > 0) {
-    char c = static_cast<char>(Serial.read());
-    controller.processByte(c, nowMs);
-    applyRelaysToHardware();
-    saveStateIfChanged();
-  }
-
-  pollPhysicalSwitches(nowMs);
-
-  controller.update(nowMs);
-  applyRelaysToHardware();
-  saveStateIfChanged();
+    // Check optional physical wall switches
+    for (int i = 0; i < NUM_DEVICES; i++) {
+        bool current = digitalRead(SWITCH_PINS[i]);
+        if (lastSwitchState[i] == HIGH && current == LOW) {
+            delay(50); // Simple debounce
+            if (digitalRead(SWITCH_PINS[i]) == LOW) {
+                setDevice(i, !deviceState[i]);
+            }
+        }
+        lastSwitchState[i] = current;
+    }
 }
